@@ -1,6 +1,6 @@
 [package]
 name = "navis-fabrica"
-version = "1.0.33"
+version = "1.0.34"
 description = "Navis-Fabrica desktop workshop"
 edition = "2021"
 
@@ -38,3 +38,7 @@ portal-fixtures = ["portal-client/host-fixtures"]
 name = "portal_fixture"
 path = "examples/portal_fixture.rs"
 required-features = ["portal-fixtures"]
+
+[profile.dev]
+debug = 0
+incremental = false

@@ -184,6 +184,37 @@ def backup_inventory(name,root,excludes,snapshot_paths,working_copy):
   files=kept
  return files,skipped
 
+def vera_working_duplicates(files,staged,snapshot_paths):
+ # In backup mode compare the frozen bytes, never a possibly stale live match.
+ candidates={}
+ working=[]
+ for rel,path,size,_ in files:
+  if rel in snapshot_paths: continue
+  folder=rel.partition("/")[0].casefold()
+  if folder=="working": working.append((rel,size))
+  elif folder in {"selects","wardrobe","references"}:
+   candidates.setdefault(size,[]).append(rel)
+ paths={rel:staged[rel] if staged is not None else path for rel,path,_,_ in files if rel not in snapshot_paths}
+ hashes={}
+ def fingerprint(rel):
+  if rel not in hashes:
+   with paths[rel].open("rb") as stream: hashes[rel]=digest(stream)
+  return hashes[rel]
+ duplicates=[]
+ for rel,size in working:
+  for retained in candidates.get(size,()):
+   if fingerprint(rel)!=fingerprint(retained): continue
+   with paths[rel].open("rb") as a,paths[retained].open("rb") as b:
+    if any(x!=y for x,y in zip(iter(lambda:a.read(1048576),b""),iter(lambda:b.read(1048576),b""),strict=True)):
+     continue
+   duplicates.append({"path":rel,"reason":"Identical Vera working copy","restore_from":retained,
+                      "size":size,"sha256":fingerprint(rel)})
+   break
+ if duplicates:
+  saved=sum(d["size"] for d in duplicates)
+  print(f"  Vera: {len(duplicates)} duplicate paths, {saved:,} bytes omitted, {len(files)-len(duplicates)} files retained",flush=True)
+ return duplicates
+
 def archive_one(name,root,dest,excludes,mode,snapshot_paths=None,*,working_copy=False):
  if working_copy: excludes=set(excludes)|{".git"}
  snapshot_paths=snapshot_paths or []
@@ -201,7 +232,9 @@ def archive_one(name,root,dest,excludes,mode,snapshot_paths=None,*,working_copy=
   if rel not in by_rel: raise RuntimeError(f"configured snapshot file not found in source inventory: {rel}")
  stamp=datetime.now().astimezone().strftime("%Y-%m-%d"); final=dest/f"{name}_{stamp}.zip"; partial=dest/(final.name+".partial")
  print(f"{mode.upper()} {name}: {len(files)} files, {total:,} bytes -> {final.name}",flush=True)
+ dedup=working_copy and name.casefold()=="vera"
  if mode=="plan":
+  if dedup: skipped.extend(vera_working_duplicates(files,None,snapshot_paths))
   if skipped: print(f"  {len(skipped)} excluded or unsupported entries will be listed in the manifest",flush=True)
   return
  if final.exists(): raise RuntimeError(f"refusing to overwrite existing archive: {final.name}")
@@ -238,8 +271,12 @@ def archive_one(name,root,dest,excludes,mode,snapshot_paths=None,*,working_copy=
      return [(a,s,m) for a,_,s,m in rows if a not in snap_files]
     if regular(files)!=regular(current): raise RuntimeError("source file inventory changed during local copy")
     print("  Local working copy captured without Git history",flush=True)
+   duplicates=vera_working_duplicates(files,staged,snapshot_paths) if dedup else []
+   skipped.extend(duplicates)
+   omitted={d["path"] for d in duplicates}
    with zipfile.ZipFile(archive,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6,allowZip64=True) as z:
     for rel,p,size,mtime in files:
+     if rel in omitted: continue
      source=snap_files[rel][0] if rel in snap_files else staged.get(rel,p)
      if not working_copy and rel not in snap_files and file_identity(p)[:2]!=(size,mtime): raise RuntimeError(f"source changed before read: {rel}")
      h=hashlib.sha256(); wrote=0
@@ -247,6 +284,11 @@ def archive_one(name,root,dest,excludes,mode,snapshot_paths=None,*,working_copy=
       for block in iter(lambda:src.read(1024*1024),b""): h.update(block); out.write(block); wrote+=len(block)
      if not working_copy and rel not in snap_files and file_identity(p)[:2]!=(size,mtime): raise RuntimeError(f"source changed while reading: {rel}")
      manifest["files"].append({"path":rel,"size":wrote,"sha256":h.hexdigest()})
+    if duplicates:
+     archived={r["path"]:r["sha256"] for r in manifest["files"]}
+     for d in duplicates:
+      if archived.get(d["restore_from"])!=d["sha256"]:
+       raise RuntimeError(f"Vera duplicate has no matching archived source: {d['path']}")
     z.writestr(f"{name}/BACKUP-MANIFEST.json",json.dumps(manifest,ensure_ascii=False,indent=2).encode("utf-8"))
    with zipfile.ZipFile(archive) as z:
     if z.testzip(): raise RuntimeError("ZIP CRC check failed")

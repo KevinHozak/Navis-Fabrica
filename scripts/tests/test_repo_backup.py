@@ -165,6 +165,30 @@ class RepoBackupTests(unittest.TestCase):
     self.assertEqual(json.loads(z.read("Agents/private/fabrica/versions/new.json")),{"v":2})
     self.assertIn("Agents/private/fabrica/versions/a.lock",z.namelist())
     self.assertIn("Agents/private/fabrica/versions/nested/other.json",z.namelist())
+ def test_vera_deduplicates_only_exact_working_matches_and_records_restore_paths(self):
+  with tempfile.TemporaryDirectory() as td:
+   src=Path(td)/"src"; dest=Path(td)/"out"; dest.mkdir()
+   data={"Working/old/copy.mp4":b"take","Selects/final.mp4":b"take",
+         "Working/final.mp4":b"edit","Wardrobe/A.png":b"look","Working/look.png":b"look",
+         "Working/one.png":b"only","Working/two.png":b"only","Working/kit.jpg":b"face",
+         "References/source.jpg":b"face","Portal State/data":b"only"}
+   for rel,b in data.items():
+    f=src/rel; f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes(b)
+   for name,weekly in [("Other",True),("Vera",False),("Vera",True)]:
+    folder=dest/(name+str(weekly)); folder.mkdir()
+    archive=rb.archive_one(name,src,folder,set(),"backup",working_copy=weekly)
+    with zipfile.ZipFile(archive) as z:
+     manifest=json.loads(z.read(name+"/BACKUP-MANIFEST.json"))
+     restored={r["path"]:z.read(name+"/"+r["path"]) for r in manifest["files"]}
+     omitted={r["path"]:r["restore_from"] for r in manifest["skipped"]}
+     expected={"Working/old/copy.mp4":"Selects/final.mp4","Working/look.png":"Wardrobe/A.png",
+               "Working/kit.jpg":"References/source.jpg"} if name=="Vera" and weekly else {}
+     self.assertEqual(omitted,expected)
+     for rel,target in omitted.items():
+      self.assertNotIn(name+"/"+rel,z.namelist())
+      restored[rel]=restored[target]
+     self.assertEqual(restored,data)
+   self.assertEqual({k:(src/k).read_bytes() for k in data},data)
  def test_cloudflare_working_copy_omits_only_kyvern_staging(self):
   with tempfile.TemporaryDirectory() as td:
    src=Path(td)/"Cloudflare"; out=Path(td)/"out"; out.mkdir()

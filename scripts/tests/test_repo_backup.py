@@ -189,6 +189,27 @@ class RepoBackupTests(unittest.TestCase):
       restored[rel]=restored[target]
      self.assertEqual(restored,data)
    self.assertEqual({k:(src/k).read_bytes() for k in data},data)
+ def test_gp_dev_weekly_mysql_distribution(self):
+  with tempfile.TemporaryDirectory() as td:
+   src=Path(td)/"GP-Dev"; out=Path(td)/"out"; out.mkdir()
+   base="v1/local/mysql84/"
+   server="server/mysql-8.4.13-winx64/"
+   omit=[base+"downloads/mysql-8.4.13-winx64.zip"]+[base+server+p for p in
+         ("bin/mysqld.exe","bin/mysql.pdb","lib/plugin/test.dll","lib/mysql.lib")]
+   keep=[base+p for p in ("runtime/data/db/table.ibd","runtime/admin.cnf","my.ini",
+         "install-mysql.ps1","downloads/dump.zip",server+"bin/my.ini",server+"data/ibdata1")]
+   keep.append("other/mysql-8.4.13-winx64/bin/mysql.exe")
+   for rel in omit+keep:
+    f=src/rel; f.parent.mkdir(parents=True,exist_ok=True); f.write_text("fixture")
+   for name,weekly in [("Other",True),("GP-Dev",False)]:
+    rows,_=rb.backup_inventory(name,src,set(),[],weekly)
+    self.assertEqual({r[0] for r in rows},set(omit+keep))
+   rb.archive_one("GP-Dev",src,out,set(),"backup",working_copy=True)
+   with zipfile.ZipFile(next(out.glob("*.zip"))) as z:
+    manifest=json.loads(z.read("GP-Dev/BACKUP-MANIFEST.json"))
+    self.assertEqual({r["path"] for r in manifest["skipped"]},set(omit))
+    self.assertEqual(set(z.namelist()),{"GP-Dev/"+p for p in keep+["BACKUP-MANIFEST.json"]})
+
  def test_cloudflare_working_copy_omits_only_kyvern_staging(self):
   with tempfile.TemporaryDirectory() as td:
    src=Path(td)/"Cloudflare"; out=Path(td)/"out"; out.mkdir()

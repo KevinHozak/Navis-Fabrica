@@ -170,9 +170,23 @@ def snapshot_file(source,target,relative):
 # Keep scripts, .bson, .tts, .unity scenes, editable SVGs and unknown formats.
 PBF_ASSETS=frozenset(".png .jpeg .jpg .webp .pdf .mp3 .ogg .wav .obj .unity3d".split())
 
+# Match only the distribution layout used by GP-Dev's install-mysql.ps1.
+MYSQL84_PACKAGE=re.compile(
+ r"v1/local/mysql84/(?:downloads/mysql-8\.4\.\d+-winx64\.zip|"
+ r"server/mysql-8\.4\.\d+-winx64/(?:bin|lib)/.+\.(?:exe|dll|lib|pdb))",re.I)
+
 def backup_inventory(name,root,excludes,snapshot_paths,working_copy):
  files,skipped=inventory(root,excludes,snapshot_paths,
                          skip_kyvern_staging=working_copy and name.casefold()=="cloudflare")
+ if working_copy and name.casefold()=="gp-dev":
+  kept=[]
+  for row in files:
+   rel=row[0]
+   if MYSQL84_PACKAGE.fullmatch(rel):
+    skipped.append({"path":rel,"reason":"MySQL distribution installer or binary excluded from weekly backup"})
+   else:
+    kept.append(row)
+  files=kept
  if working_copy and name.casefold()=="gp-vault":
   kept=[]
   for row in files:

@@ -165,6 +165,25 @@ class RepoBackupTests(unittest.TestCase):
     self.assertEqual(json.loads(z.read("Agents/private/fabrica/versions/new.json")),{"v":2})
     self.assertIn("Agents/private/fabrica/versions/a.lock",z.namelist())
     self.assertIn("Agents/private/fabrica/versions/nested/other.json",z.namelist())
+ def test_cloudflare_working_copy_omits_only_kyvern_staging(self):
+  with tempfile.TemporaryDirectory() as td:
+   src=Path(td)/"Cloudflare"; out=Path(td)/"out"; out.mkdir()
+   stage="Kyvern-Realm/.wrangler/public-test/index.html"
+   kept=["Kyvern-Realm/public/index.html","Kyvern-Realm/private/source.md",
+         "Kyvern-Realm/tools/build-public.py","Kyvern-Realm/public-manifest.json",
+         "another/.wrangler/state.json","Kyvern-Realm/.wrangler.toml"]
+   for rel in [stage]+kept:
+    f=src/rel; f.parent.mkdir(parents=True,exist_ok=True); f.write_text("fixture")
+   for name,weekly in [("Other",True),("Cloudflare",False)]:
+    rows,_=rb.backup_inventory(name,src,set(),[],weekly)
+    self.assertIn(stage,[r[0] for r in rows])
+   rb.archive_one("Cloudflare",src,out,set(),"backup",working_copy=True)
+   with zipfile.ZipFile(next(out.glob("*.zip"))) as z:
+    manifest=json.loads(z.read("Cloudflare/BACKUP-MANIFEST.json"))
+    self.assertEqual({item["path"] for item in manifest["files"]},set(kept))
+    self.assertEqual([item["path"] for item in manifest["skipped"]],["Kyvern-Realm/.wrangler"])
+    self.assertNotIn("Cloudflare/"+stage,z.namelist())
+   self.assertTrue((src/stage).exists())
  def test_pbf_asset_exclusions_are_scoped_to_gp_vault_weekly(self):
   with tempfile.TemporaryDirectory() as td:
    root=Path(td); src=root/"GP-Vault"; dest=root/"out"; dest.mkdir()

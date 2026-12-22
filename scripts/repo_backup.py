@@ -95,7 +95,7 @@ def snapshot_sidecar_reason(rel,snapshot_paths):
    return "transient atomic JSON replacement file for configured snapshot omitted"
  return None
 
-def inventory(root,excludes,snapshot_paths=()):
+def inventory(root,excludes,snapshot_paths=(),*,skip_kyvern_staging=False):
  files=[]; skipped=[]
  def walk(d):
   try: entries=sorted(d.iterdir(),key=lambda p:p.name.casefold())
@@ -104,6 +104,8 @@ def inventory(root,excludes,snapshot_paths=()):
    rel=p.relative_to(root).as_posix()
    if ".git" in excludes and p.name.casefold()==".git":
     skipped.append({"path":rel,"reason":"Git metadata excluded"}); continue
+   if skip_kyvern_staging and rel.casefold()=="kyvern-realm/.wrangler" and p.is_dir():
+    skipped.append({"path":rel,"reason":"Kyvern Realm deployment staging excluded from weekly backup"}); continue
    sidecar=snapshot_sidecar_reason(rel,snapshot_paths)
    if sidecar: skipped.append({"path":rel,"reason":sidecar}); continue
    if is_link(p): skipped.append({"path":rel,"reason":"symlink/junction/reparse point not traversed"}); continue
@@ -169,7 +171,8 @@ def snapshot_file(source,target,relative):
 PBF_ASSETS=frozenset(".png .jpeg .jpg .webp .pdf .mp3 .ogg .wav .obj .unity3d".split())
 
 def backup_inventory(name,root,excludes,snapshot_paths,working_copy):
- files,skipped=inventory(root,excludes,snapshot_paths)
+ files,skipped=inventory(root,excludes,snapshot_paths,
+                         skip_kyvern_staging=working_copy and name.casefold()=="cloudflare")
  if working_copy and name.casefold()=="gp-vault":
   kept=[]
   for row in files:

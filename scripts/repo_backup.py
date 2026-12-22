@@ -86,6 +86,7 @@ def config_data(path):
 
 def snapshot_sidecar_reason(rel,snapshot_paths):
  path=Path(rel)
+ if not rel.casefold().endswith(("-wal","-shm","-journal",".tmp")): return None
  for configured in snapshot_paths:
   snap=Path(configured)
   if snap.suffix.casefold() in (".sqlite3",".db") and rel in {configured+"-wal",configured+"-shm",configured+"-journal"}:
@@ -101,6 +102,8 @@ def inventory(root,excludes,snapshot_paths=()):
   except OSError as e: raise RuntimeError(f"cannot read {d}: {e}")
   for p in entries:
    rel=p.relative_to(root).as_posix()
+   if ".git" in excludes and p.name.casefold()==".git":
+    skipped.append({"path":rel,"reason":"Git metadata excluded"}); continue
    sidecar=snapshot_sidecar_reason(rel,snapshot_paths)
    if sidecar: skipped.append({"path":rel,"reason":sidecar}); continue
    if is_link(p): skipped.append({"path":rel,"reason":"symlink/junction/reparse point not traversed"}); continue
@@ -161,45 +164,103 @@ def snapshot_file(source,target,relative):
   return {"path":relative,"method":"sqlite-online-backup","size":target.stat().st_size,"sha256":h.hexdigest()}
  raise RuntimeError(f"unsupported snapshot file type: {relative}")
 
-def archive_one(name,root,dest,excludes,mode,snapshot_paths=None):
+# Only the GP-Vault weekly working copy omits replaceable board-game media.
+# Keep scripts, .bson, .tts, .unity scenes, editable SVGs and unknown formats.
+PBF_ASSETS=frozenset(".png .jpeg .jpg .webp .pdf .mp3 .ogg .wav .obj .unity3d".split())
+
+def backup_inventory(name,root,excludes,snapshot_paths,working_copy):
+ files,skipped=inventory(root,excludes,snapshot_paths)
+ if working_copy and name.casefold()=="gp-vault":
+  kept=[]
+  for row in files:
+   rel,p,_,_=row
+   if rel.casefold().startswith("pbf/") and p.suffix.casefold() in PBF_ASSETS:
+    skipped.append({"path":rel,"reason":"PBF asset excluded from weekly backup"})
+   else:
+    kept.append(row)
+  files=kept
+ return files,skipped
+
+def archive_one(name,root,dest,excludes,mode,snapshot_paths=None,*,working_copy=False):
+ if working_copy: excludes=set(excludes)|{".git"}
  snapshot_paths=snapshot_paths or []
- files,skipped=inventory(root,excludes,snapshot_paths); total=sum(x[2] for x in files)
+ files,skipped=backup_inventory(name,root,excludes,snapshot_paths,working_copy); total=sum(x[2] for x in files)
  by_rel={rel:(path,size,mtime) for rel,path,size,mtime in files}
+ # Expand only direct JSON children already admitted by the safe inventory.
+ # Never walk a second tree or follow links to discover changing version files.
+ json_dirs={Path(item).parent for item in snapshot_paths if Path(item).name=="*.json"}
+ if json_dirs:
+  explicit=[item for item in snapshot_paths if Path(item).name!="*.json"]
+  discovered=[rel for rel in by_rel if Path(rel).parent in json_dirs and Path(rel).suffix.casefold()==".json"]
+  snapshot_paths=list(dict.fromkeys(explicit+discovered))
+  print(f"  Stable JSON directory snapshots: {len(discovered)}",flush=True)
  for rel in snapshot_paths:
   if rel not in by_rel: raise RuntimeError(f"configured snapshot file not found in source inventory: {rel}")
  stamp=datetime.now().astimezone().strftime("%Y-%m-%d"); final=dest/f"{name}_{stamp}.zip"; partial=dest/(final.name+".partial")
  print(f"{mode.upper()} {name}: {len(files)} files, {total:,} bytes -> {final.name}",flush=True)
  if mode=="plan":
-  if skipped: print(f"  {len(skipped)} link/cache/unsupported entries will be listed in the manifest",flush=True)
+  if skipped: print(f"  {len(skipped)} excluded or unsupported entries will be listed in the manifest",flush=True)
   return
  if final.exists(): raise RuntimeError(f"refusing to overwrite existing archive: {final.name}")
  if partial.exists(): raise RuntimeError(f"partial archive already exists: {partial.name}")
  manifest={"schema_version":1,"repository":name,"source":str(root),"created_utc":datetime.now(timezone.utc).isoformat(),"files":[],"snapshots":[],"skipped":skipped,"exclusions":sorted(excludes)}
  try:
   with tempfile.TemporaryDirectory(prefix="repo-backup-") as scratch:
+   if working_copy:
+    # Reserve space for the staged tree, a nearly incompressible ZIP and system headroom.
+    needed=2*total+len(files)*8192+1024**3
+    available=shutil.disk_usage(scratch).free
+    if available<needed:
+     raise RuntimeError(f"insufficient local staging space: need {needed:,} bytes, have {available:,}")
    snap_files={}
    for i,rel in enumerate(snapshot_paths):
     snap_path=Path(scratch)/f"snapshot-{i}{Path(rel).suffix}"
     rec=snapshot_file(by_rel[rel][0],snap_path,rel); rec["source_path"]=str(by_rel[rel][0]); snap_files[rel]=(snap_path,rec); manifest["snapshots"].append(rec)
-   with zipfile.ZipFile(partial,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6,allowZip64=True) as z:
+   staged={}
+   archive=partial
+   if working_copy:
+    # Freeze the eligible working files before compression. Never hardlink live files.
+    manifest["git_history"]=False
+    archive=Path(scratch)/"archive.zip"
+    for i,(rel,p,size,mtime) in enumerate(files):
+     if rel in snap_files: continue
+     before=file_identity(p)
+     if before[:2]!=(size,mtime) or is_link(p): raise RuntimeError(f"source changed before copy: {rel}")
+     target=Path(scratch)/f"file-{i}"
+     shutil.copyfile(p,target)
+     if file_identity(p)!=before or target.stat().st_size!=size: raise RuntimeError(f"source changed during copy: {rel}")
+     staged[rel]=target
+    current,_=backup_inventory(name,root,excludes,snapshot_paths,working_copy)
+    def regular(rows):
+     return [(a,s,m) for a,_,s,m in rows if a not in snap_files]
+    if regular(files)!=regular(current): raise RuntimeError("source file inventory changed during local copy")
+    print("  Local working copy captured without Git history",flush=True)
+   with zipfile.ZipFile(archive,"x",compression=zipfile.ZIP_DEFLATED,compresslevel=6,allowZip64=True) as z:
     for rel,p,size,mtime in files:
-     source=snap_files[rel][0] if rel in snap_files else p
-     if rel not in snap_files and file_identity(p)[:2]!=(size,mtime): raise RuntimeError(f"source changed before read: {rel}")
+     source=snap_files[rel][0] if rel in snap_files else staged.get(rel,p)
+     if not working_copy and rel not in snap_files and file_identity(p)[:2]!=(size,mtime): raise RuntimeError(f"source changed before read: {rel}")
      h=hashlib.sha256(); wrote=0
      with source.open("rb") as src,z.open(f"{name}/{rel}","w",force_zip64=True) as out:
       for block in iter(lambda:src.read(1024*1024),b""): h.update(block); out.write(block); wrote+=len(block)
-     if rel not in snap_files and file_identity(p)[:2]!=(size,mtime): raise RuntimeError(f"source changed while reading: {rel}")
+     if not working_copy and rel not in snap_files and file_identity(p)[:2]!=(size,mtime): raise RuntimeError(f"source changed while reading: {rel}")
      manifest["files"].append({"path":rel,"size":wrote,"sha256":h.hexdigest()})
     z.writestr(f"{name}/BACKUP-MANIFEST.json",json.dumps(manifest,ensure_ascii=False,indent=2).encode("utf-8"))
-   with zipfile.ZipFile(partial) as z:
+   with zipfile.ZipFile(archive) as z:
     if z.testzip(): raise RuntimeError("ZIP CRC check failed")
     for rec in manifest["files"]:
      with z.open(f"{name}/{rec['path']}") as f:
       if digest(f)!=rec["sha256"]: raise RuntimeError(f"archive hash mismatch: {rec['path']}")
-   now,_=inventory(root,excludes,snapshot_paths)
-   before=[(a,s,m) for a,_,s,m in files if a not in snap_files]
-   after=[(a,s,m) for a,_,s,m in now if a not in snap_files]
-   if before!=after: raise RuntimeError("source file inventory changed during backup")
+   if working_copy:
+    print("  Local ZIP verified, transferring to destination",flush=True)
+    with archive.open("rb") as src,partial.open("xb") as out:
+     shutil.copyfileobj(src,out,4*1024*1024)
+    with archive.open("rb") as src,partial.open("rb") as copied:
+     if digest(src)!=digest(copied): raise RuntimeError("transfer hash mismatch")
+   else:
+    now,_=inventory(root,excludes,snapshot_paths)
+    before=[(a,s,m) for a,_,s,m in files if a not in snap_files]
+    after=[(a,s,m) for a,_,s,m in now if a not in snap_files]
+    if before!=after: raise RuntimeError("source file inventory changed during backup")
    # Windows rename is atomic and refuses an existing destination on the target platform.
    if os.name == "nt": os.rename(partial,final)
    else: os.link(partial,final); partial.unlink()
@@ -208,6 +269,7 @@ def archive_one(name,root,dest,excludes,mode,snapshot_paths=None):
 
 def main(argv=None):
  ap=argparse.ArgumentParser(description="Plan or create verified ZIP snapshots of local Git repositories.")
+ ap.add_argument("--working-copy",action="store_true",help="stage current files locally, omit Git metadata and verify the transferred ZIP")
  ap.add_argument("--config",required=True,help="external JSON configuration")
  ap.add_argument("--repo",help="limit to one repository by folder/name")
  ap.add_argument("mode",choices=("plan","backup"),help="plan is read-only; backup creates archives")
@@ -229,7 +291,7 @@ def main(argv=None):
   if a.repo and not any(n.casefold()==a.repo.casefold() for n,_ in rows): raise ValueError(f"repository not found: {a.repo}")
   if not selected: print("No eligible repositories were selected.")
   for n,p in selected:
-   try: archive_one(n,p,dest,ex,a.mode,snapshot_config.get(n,[]))
+   try: archive_one(n,p,dest,ex,a.mode,snapshot_config.get(n,[]),working_copy=a.working_copy)
    except Exception as e: print(f"FAILED {n}: {e}",file=sys.stderr); failures.append(n)
   if failures: print("Failed repositories: " + ", ".join(failures),file=sys.stderr); return 1
   return 0

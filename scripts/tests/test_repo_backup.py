@@ -71,7 +71,18 @@ class RepoBackupTests(unittest.TestCase):
    root=Path(td)/"repo"; root.mkdir(); target=Path(td)/"outside"; target.mkdir(); (target/"secret.txt").write_text("outside")
    junction=root/"link"
    try: os.symlink(target,junction,target_is_directory=True)
-   except (OSError,NotImplementedError): self.skipTest("directory link creation is unavailable")
+   except NotImplementedError:
+    self.skipTest("directory link creation is unavailable")
+   except OSError as exc:
+    if os.name!="nt":
+     self.skipTest(f"directory link creation is unavailable: {exc}")
+    if exc.winerror!=1314:
+     raise
+    # Windows can create directory junctions without the symbolic-link privilege.
+    import _winapi
+    _winapi.CreateJunction(str(target),str(junction))
+    self.assertTrue(os.path.isjunction(junction))
+   self.assertTrue(junction.samefile(target))
    files,skipped=rb.inventory(root,set())
    self.assertFalse(files); self.assertTrue(any(x["path"]=="link" for x in skipped))
  def test_filesystem_inspection_error_fails_closed(self):

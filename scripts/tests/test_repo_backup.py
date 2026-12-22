@@ -232,4 +232,44 @@ class RepoBackupTests(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError,"source changed while reading|inventory changed"): rb.archive_one("r",src,dest,set(),"backup")
    finally: rb.digest=original
    self.assertFalse(list(dest.glob("*.zip"))); self.assertTrue(list(dest.glob("*.partial")))
+class RetentionTests(unittest.TestCase):
+ def test_rotation_uses_distinct_periods_and_permanent_pin(self):
+  with tempfile.TemporaryDirectory() as td:
+   dest=Path(td)
+   keep=["2029-06-25","2029-06-19","2029-06-11","2029-06-04","2029-05-22",
+         "2029-04-19","2029-03-01","2028-12-01","2026-12-22"]
+   expire=["2029-06-18","2029-05-01","2029-02-20","2028-01-03","2027-12-01"]
+   for stamp in keep+expire+["2030-01-01","2029-02-31"]:
+    (dest/f"Navis-Vault_{stamp}.zip").touch()
+   for other in ["Other_2020-01-01.zip","Navis-Vault_2020-01-01.zip.partial"]:
+    (dest/other).touch()
+   with patch.object(rb,"managed_archive",return_value=True):
+    plan=rb.retention_plan(dest,"Navis-Vault",rb.date(2029,6,25))
+   self.assertEqual([day.isoformat() for day,_ in plan],expire)
+ def test_preview_and_failure_preserve_files_then_verified_run_rotates(self):
+  with tempfile.TemporaryDirectory() as td:
+   root=Path(td); dest=root/"dest"; dest.mkdir(); repo=root/"repo"; repo.mkdir()
+   (repo/"work").write_text("content")
+   today=rb.date.today()
+   from datetime import timedelta
+   def make(days):
+    path=dest/f"repo_{today-timedelta(days=days)}.zip"
+    with zipfile.ZipFile(path,"w") as z:
+     z.writestr("repo/work","text")
+     z.writestr("repo/BACKUP-MANIFEST.json",json.dumps(dict(schema_version=1,repository="repo",files=[{"path":"work"}])))
+    return path
+   for days in [7,14,21,45,80,115,450]:make(days)
+   expired=make(1500); foreign=dest/"repo_2000-01-01.zip";foreign.write_text("unmanaged")
+   cfg=root/"cfg.json"; cfg.write_text(json.dumps(dict(schema_version=1,destination=str(dest),repositories=[dict(name="repo",path=str(repo))])))
+   args=["--config",str(cfg),"--working-copy","--retention"]
+   with patch.object(rb,"github_remote_present",return_value=False):
+    self.assertEqual(rb.main(args+["plan"]),0)
+    self.assertTrue(expired.exists())
+    with patch.object(rb,"archive_one",side_effect=RuntimeError("verification failed")):
+     self.assertEqual(rb.main(args+["backup"]),1)
+    self.assertTrue(expired.exists())
+    self.assertEqual(rb.main(args+["backup"]),0)
+    self.assertFalse(expired.exists())
+    self.assertEqual(foreign.read_text(),"unmanaged")
+
 if __name__=="__main__": unittest.main()

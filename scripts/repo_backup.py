@@ -1,6 +1,6 @@
 from __future__ import annotations
 import argparse, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 DEFAULT_EXCLUDES={"node_modules",".venv","venv","__pycache__","target","dist","build",".pytest_cache",".mypy_cache",".ruff_cache",".worktrees"}
@@ -265,10 +265,77 @@ def archive_one(name,root,dest,excludes,mode,snapshot_paths=None,*,working_copy=
    if os.name == "nt": os.rename(partial,final)
    else: os.link(partial,final); partial.unlink()
    print(f"  VERIFIED {final.name} ({final.stat().st_size:,} bytes)")
+   return final
  except Exception: raise
+
+# This archive contains local Git history excluded from future working copies.
+PINNED_ARCHIVES=frozenset({"navis-vault_2026-12-22.zip"})
+
+def retention_plan(dest,name,through):
+ # Work only with completed, dated files for this exact repository. Each tier
+ # starts before the last calendar period covered by the previous tier.
+ pattern=re.compile(re.escape(name)+r"_(\d{4}-\d{2}-\d{2})\.zip")
+ candidates=[]
+ for path in dest.iterdir():
+  match=pattern.fullmatch(path.name)
+  if not match or path.name.casefold() in PINNED_ARCHIVES: continue
+  try: day=date.fromisoformat(match[1])
+  except ValueError: continue
+  if day>through or is_link(path) or not path.is_file(): continue
+  if managed_archive(path,name): candidates.append((day,path))
+ candidates.sort(reverse=True)
+ keep=set()
+ boundary=None
+ for count,period in [(4,lambda d:d.isocalendar()[:2]),(3,lambda d:(d.year,d.month)),(1,lambda d:d.year)]:
+  used=set()
+  for day,path in candidates:
+   key=period(day)
+   if boundary and key>=period(boundary): continue
+   if key in used: continue
+   used.add(key)
+   keep.add(path)
+   last=day
+   if len(used)==count: break
+  if len(used)<count: break
+  boundary=last
+ return [(day,path) for day,path in candidates if path not in keep]
+
+def managed_archive(path,name):
+ # Leave foreign, legacy and unreadable files untouched even on a name match.
+ try:
+  with zipfile.ZipFile(path) as z:
+   info=z.getinfo(name+"/BACKUP-MANIFEST.json")
+   if info.file_size>64*1024**2: return False
+   m=json.loads(z.read(info))
+   return (isinstance(m,dict) and m.get("schema_version")==1 and m.get("repository")==name
+           and isinstance(m.get("files"),list) and bool(m["files"])
+           and len(m["files"])+1==len(z.infolist()))
+ except (KeyError,ValueError,zipfile.BadZipFile,RuntimeError,OSError):
+  return False
+
+def rotate(dest,name,verified=None):
+ through=date.today()
+ if verified is not None:
+  if verified!=dest/f"{name}_{through.isoformat()}.zip" or is_link(verified) or not managed_archive(verified,name):
+   raise RuntimeError("Retention stopped: missing or unexpected new archive")
+  identity=file_identity(verified)
+ plan=retention_plan(dest,name,through)
+ for day,path in plan:
+  if day>=through: continue
+  previous=file_identity(path)
+  if not managed_archive(path,name):
+   print("  PRESERVED unrecognized archive",path.name); continue
+  if verified is None:
+   print("  WOULD REMOVE after verified backup",path.name); continue
+  if (is_link(verified) or file_identity(verified)!=identity or is_link(path)
+      or file_identity(path)!=previous or path.name.casefold() in PINNED_ARCHIVES):
+   raise RuntimeError("Retention stopped: archive changed")
+  path.unlink()
+  print("  REMOVED expired archive",path.name,flush=True)
 
 def main(argv=None):
  ap=argparse.ArgumentParser(description="Plan or create verified ZIP snapshots of local Git repositories.")
+ ap.add_argument("--retention",action="store_true",help="preview in plan, or rotate 4 weekly, 3 older monthly and 1 older annual ZIPs after verification")
  ap.add_argument("--working-copy",action="store_true",help="stage current files locally, omit Git metadata and verify the transferred ZIP")
  ap.add_argument("--config",required=True,help="external JSON configuration")
  ap.add_argument("--repo",help="limit to one repository by folder/name")
@@ -291,7 +358,10 @@ def main(argv=None):
   if a.repo and not any(n.casefold()==a.repo.casefold() for n,_ in rows): raise ValueError(f"repository not found: {a.repo}")
   if not selected: print("No eligible repositories were selected.")
   for n,p in selected:
-   try: archive_one(n,p,dest,ex,a.mode,snapshot_config.get(n,[]),working_copy=a.working_copy)
+   try:
+    verified=archive_one(n,p,dest,ex,a.mode,snapshot_config.get(n,[]),working_copy=a.working_copy)
+    if a.retention and (a.mode=="plan" or verified is not None):
+     rotate(dest,n,verified)
    except Exception as e: print(f"FAILED {n}: {e}",file=sys.stderr); failures.append(n)
   if failures: print("Failed repositories: " + ", ".join(failures),file=sys.stderr); return 1
   return 0
